@@ -9,6 +9,50 @@ import 'package:serverpod/src/util/date_time_extension.dart';
 import 'package:serverpod_shared/serverpod_shared.dart';
 import 'package:system_resources_2/system_resources_2.dart';
 
+const _healthCheckSchedulingSafetyMargin = Duration(seconds: 1);
+
+/// Persists a health check result while preserving one row per health bucket.
+///
+/// This is public only so Serverpod's integration tests can verify conflict
+/// handling. It is not exported from the package's public API.
+Future<void> persistHealthCheckResult(
+  Session session,
+  ServerHealthResult result,
+) async {
+  if (result.metrics.isNotEmpty) {
+    await ServerHealthMetric.db.insert(
+      session,
+      result.metrics,
+      ignoreConflicts: true,
+    );
+  }
+
+  if (result.connectionInfos.isNotEmpty) {
+    await ServerHealthConnectionInfo.db.insert(
+      session,
+      result.connectionInfos,
+      ignoreConflicts: true,
+    );
+  }
+}
+
+/// Returns the delay to the next health check interval.
+///
+/// Scheduling just after the wall-clock boundary prevents a timer that wakes
+/// fractionally early from reusing the previous interval's truncated timestamp.
+/// This is public only so the calculation can be unit tested.
+Duration timeUntilNextHealthCheck({
+  required DateTime now,
+  required Duration interval,
+}) {
+  final utcNow = now.toUtc();
+  return utcNow
+      .truncateTo(interval)
+      .add(interval)
+      .add(_healthCheckSchedulingSafetyMargin)
+      .difference(utcNow);
+}
+
 /// Performs health checks on the server once a minute, typically this class
 /// is managed internally by Serverpod. Writes results to the database.
 /// The [HealthCheckManager] is also responsible for periodically read and update
@@ -137,20 +181,13 @@ class HealthCheckManager {
         var result = await performHealthChecks(_pod, granularity: interval);
         numHealthChecks = result.metrics.length;
 
-        for (var metric in result.metrics) {
-          await ServerHealthMetric.db.insertRow(session, metric);
-        }
-
-        for (var connectionInfo in result.connectionInfos) {
-          await ServerHealthConnectionInfo.db.insertRow(
-            session,
-            connectionInfo,
-          );
-        }
-      } catch (e) {
-        // ISSUE(https://github.com/serverpod/serverpod/issues/4123):
-        // Sometimes serverpod attempts to write duplicate health checks for the
-        // same time.
+        await persistHealthCheckResult(session, result);
+      } catch (e, stackTrace) {
+        _reportException(
+          e,
+          stackTrace,
+          message: 'Failed to perform or persist health checks',
+        );
       }
 
       await _pod.reloadRuntimeSettings();
@@ -461,7 +498,9 @@ class HealthCheckManager {
   }
 
   Duration _timeUntilNextInterval() {
-    var now = DateTime.now().toUtc();
-    return now.truncateTo(interval).add(interval).difference(now);
+    return timeUntilNextHealthCheck(
+      now: DateTime.now(),
+      interval: interval,
+    );
   }
 }

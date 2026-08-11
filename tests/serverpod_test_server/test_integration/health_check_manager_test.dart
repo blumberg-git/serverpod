@@ -1,5 +1,7 @@
 import 'package:serverpod/protocol.dart';
 import 'package:serverpod/serverpod.dart';
+import 'package:serverpod/src/server/health_check_manager.dart'
+    show persistHealthCheckResult;
 import 'package:serverpod_test_client/serverpod_test_client.dart';
 import 'package:serverpod_test_server/src/generated/endpoints.dart' as e;
 import 'package:serverpod_test_server/src/generated/protocol.dart' as p;
@@ -91,6 +93,71 @@ void main() {
           expect(healthChecks, equals(2));
         },
         skip: 'Test is flaky on the CI. Should be fixed with #4465.',
+      );
+
+      test(
+        'duplicate health rows are ignored without dropping fresh rows',
+        () async {
+          final testServerId = 'health-collision-${Uuid().v4()}';
+          final timestamp = DateTime.utc(2026, 8, 11, 12, 34);
+          final duplicateMetric = ServerHealthMetric(
+            serverId: testServerId,
+            name: 'serverpod_database',
+            timestamp: timestamp,
+            value: 0.1,
+            isHealthy: true,
+            granularity: 1,
+          );
+          final duplicateConnectionInfo = ServerHealthConnectionInfo(
+            serverId: testServerId,
+            timestamp: timestamp,
+            active: 1,
+            closing: 0,
+            idle: 2,
+            granularity: 1,
+          );
+
+          await persistHealthCheckResult(
+            session,
+            ServerHealthResult(
+              metrics: [duplicateMetric],
+              connectionInfos: [duplicateConnectionInfo],
+            ),
+          );
+          await persistHealthCheckResult(
+            session,
+            ServerHealthResult(
+              metrics: [
+                duplicateMetric,
+                ServerHealthMetric(
+                  serverId: testServerId,
+                  name: 'fresh_metric',
+                  timestamp: timestamp,
+                  value: 1,
+                  isHealthy: true,
+                  granularity: 1,
+                ),
+              ],
+              connectionInfos: [duplicateConnectionInfo],
+            ),
+          );
+          await persistHealthCheckResult(
+            session,
+            ServerHealthResult(metrics: [], connectionInfos: []),
+          );
+
+          final metricCount = await ServerHealthMetric.db.count(
+            session,
+            where: (t) => t.serverId.equals(testServerId),
+          );
+          final connectionInfoCount = await ServerHealthConnectionInfo.db.count(
+            session,
+            where: (t) => t.serverId.equals(testServerId),
+          );
+
+          expect(metricCount, 2);
+          expect(connectionInfoCount, 1);
+        },
       );
     },
   );
