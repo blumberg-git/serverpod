@@ -9,31 +9,43 @@ import 'package:serverpod/src/util/date_time_extension.dart';
 import 'package:serverpod_shared/serverpod_shared.dart';
 import 'package:system_resources_2/system_resources_2.dart';
 
-const _healthCheckSchedulingSafetyMargin = Duration(seconds: 1);
+const _maximumHealthCheckSchedulingSafetyMargin = Duration(seconds: 1);
+const _healthCheckConflictReportInterval = Duration(hours: 1);
 
 /// Persists a health check result while preserving one row per health bucket.
 ///
 /// This is public only so Serverpod's integration tests can verify conflict
 /// handling. It is not exported from the package's public API.
-Future<void> persistHealthCheckResult(
+Future<({int skippedConnectionInfos, int skippedMetrics})>
+persistHealthCheckResult(
   Session session,
   ServerHealthResult result,
 ) async {
+  var insertedMetricCount = 0;
   if (result.metrics.isNotEmpty) {
-    await ServerHealthMetric.db.insert(
+    final insertedMetrics = await ServerHealthMetric.db.insert(
       session,
       result.metrics,
       ignoreConflicts: true,
     );
+    insertedMetricCount = insertedMetrics.length;
   }
 
+  var insertedConnectionInfoCount = 0;
   if (result.connectionInfos.isNotEmpty) {
-    await ServerHealthConnectionInfo.db.insert(
+    final insertedConnectionInfos = await ServerHealthConnectionInfo.db.insert(
       session,
       result.connectionInfos,
       ignoreConflicts: true,
     );
+    insertedConnectionInfoCount = insertedConnectionInfos.length;
   }
+
+  return (
+    skippedConnectionInfos:
+        result.connectionInfos.length - insertedConnectionInfoCount,
+    skippedMetrics: result.metrics.length - insertedMetricCount,
+  );
 }
 
 /// Returns the delay to the next health check interval.
@@ -46,10 +58,20 @@ Duration timeUntilNextHealthCheck({
   required Duration interval,
 }) {
   final utcNow = now.toUtc();
+  final proportionalSafetyMargin = Duration(
+    microseconds: interval.inMicroseconds ~/ 10,
+  );
+  final safetyMargin =
+      proportionalSafetyMargin.compareTo(
+            _maximumHealthCheckSchedulingSafetyMargin,
+          ) <
+          0
+      ? proportionalSafetyMargin
+      : _maximumHealthCheckSchedulingSafetyMargin;
   return utcNow
       .truncateTo(interval)
       .add(interval)
-      .add(_healthCheckSchedulingSafetyMargin)
+      .add(safetyMargin)
       .difference(utcNow);
 }
 
@@ -72,6 +94,9 @@ class HealthCheckManager {
   Completer<void>? _pendingHealthCheck;
 
   DateTime? _lastHealthCheckTime;
+  DateTime? _lastHealthCheckConflictReportTime;
+  int _unreportedSkippedConnectionInfos = 0;
+  int _unreportedSkippedMetrics = 0;
 
   /// Creates a new [HealthCheckManager].
   HealthCheckManager(
@@ -181,7 +206,11 @@ class HealthCheckManager {
         var result = await performHealthChecks(_pod, granularity: interval);
         numHealthChecks = result.metrics.length;
 
-        await persistHealthCheckResult(session, result);
+        final persistenceResult = await persistHealthCheckResult(
+          session,
+          result,
+        );
+        _reportHealthCheckConflicts(persistenceResult);
       } catch (e, stackTrace) {
         _reportException(
           e,
@@ -217,6 +246,40 @@ class HealthCheckManager {
       return;
     }
     _timer = Timer(_timeUntilNextInterval(), _performHealthCheck);
+  }
+
+  void _reportHealthCheckConflicts(
+    ({int skippedConnectionInfos, int skippedMetrics}) result,
+  ) {
+    if (result.skippedConnectionInfos == 0 && result.skippedMetrics == 0) {
+      return;
+    }
+
+    _unreportedSkippedConnectionInfos += result.skippedConnectionInfos;
+    _unreportedSkippedMetrics += result.skippedMetrics;
+
+    final now = DateTime.now().toUtc();
+    final lastReportTime = _lastHealthCheckConflictReportTime;
+    if (lastReportTime != null &&
+        !now.isBefore(lastReportTime) &&
+        now.difference(lastReportTime) < _healthCheckConflictReportInterval) {
+      return;
+    }
+
+    final skippedConnectionInfos = _unreportedSkippedConnectionInfos;
+    final skippedMetrics = _unreportedSkippedMetrics;
+    _unreportedSkippedConnectionInfos = 0;
+    _unreportedSkippedMetrics = 0;
+    _lastHealthCheckConflictReportTime = now;
+
+    _reportException(
+      StateError(
+        'Ignored conflicting health check rows for server ${_pod.serverId}: '
+        '$skippedMetrics metrics and $skippedConnectionInfos connection infos.',
+      ),
+      StackTrace.current,
+      message: 'Conflicting health check rows were ignored',
+    );
   }
 
   Future<void> _cleanUpClosedSessions() async {

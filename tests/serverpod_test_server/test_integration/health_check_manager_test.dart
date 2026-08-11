@@ -116,15 +116,25 @@ void main() {
             idle: 2,
             granularity: 1,
           );
+          addTearDown(() async {
+            await ServerHealthMetric.db.deleteWhere(
+              session,
+              where: (t) => t.serverId.equals(testServerId),
+            );
+            await ServerHealthConnectionInfo.db.deleteWhere(
+              session,
+              where: (t) => t.serverId.equals(testServerId),
+            );
+          });
 
-          await persistHealthCheckResult(
+          final initialWrite = await persistHealthCheckResult(
             session,
             ServerHealthResult(
               metrics: [duplicateMetric],
               connectionInfos: [duplicateConnectionInfo],
             ),
           );
-          await persistHealthCheckResult(
+          final conflictingWrite = await persistHealthCheckResult(
             session,
             ServerHealthResult(
               metrics: [
@@ -157,6 +167,10 @@ void main() {
 
           expect(metricCount, 2);
           expect(connectionInfoCount, 1);
+          expect(initialWrite.skippedMetrics, 0);
+          expect(initialWrite.skippedConnectionInfos, 0);
+          expect(conflictingWrite.skippedMetrics, 1);
+          expect(conflictingWrite.skippedConnectionInfos, 1);
         },
       );
     },
