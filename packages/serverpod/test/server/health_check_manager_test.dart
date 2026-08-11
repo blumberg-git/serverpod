@@ -35,5 +35,16 @@ void main() {
 
       expect(delay, const Duration(seconds: 31));
     });
+
+    test('keeps the safety margin below a one-second interval', () {
+      final now = DateTime.utc(2026, 8, 11, 12, 34);
+
+      final delay = timeUntilNextHealthCheck(
+        now: now,
+        interval: const Duration(seconds: 1),
+      );
+
+      expect(delay, const Duration(milliseconds: 1100));
+    });
   });
 }
