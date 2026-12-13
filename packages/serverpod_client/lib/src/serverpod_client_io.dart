@@ -81,9 +81,8 @@ class ServerpodClientRequestDelegateImpl
     // The request timeout only covers the wait for headers. Apply an idle
     // timeout to the body and let join cancel the stream on the first error.
     try {
-      return await response
-          .timeout(connectionTimeout)
-          .transform(utf8.decoder)
+      return await utf8.decoder
+          .bind(response.timeout(connectionTimeout))
           .join();
     } on HttpException catch (error, stack) {
       Error.throwWithStackTrace(
