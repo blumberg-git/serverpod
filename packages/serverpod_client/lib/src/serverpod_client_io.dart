@@ -77,22 +77,20 @@ class ServerpodClientRequestDelegateImpl
     }
   }
 
-  Future<String> _readResponse(HttpClientResponse response) {
-    var completer = Completer<String>();
-    var contents = StringBuffer();
-    response
-        .transform(const Utf8Decoder())
-        .listen(
-          (String data) {
-            contents.write(data);
-          },
-          onDone:
-              () //
-              {
-                return completer.complete(contents.toString());
-              },
-        );
-    return completer.future;
+  Future<String> _readResponse(HttpClientResponse response) async {
+    // The request timeout only covers the wait for headers. Apply an idle
+    // timeout to the body and let join cancel the stream on the first error.
+    try {
+      return await response
+          .timeout(connectionTimeout)
+          .transform(utf8.decoder)
+          .join();
+    } on HttpException catch (error, stack) {
+      Error.throwWithStackTrace(
+        ServerpodClientException(error.message, -1),
+        stack,
+      );
+    }
   }
 
   @override
